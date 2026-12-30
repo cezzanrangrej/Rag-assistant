@@ -9,6 +9,99 @@ Indexing:   files -> parser -> chunker -> embedding model -> Chroma
 Answering:  question -> embedding model -> retriever -> prompt -> LLM
 ```
  
+## Architecture
+ 
+```mermaid
+flowchart TD
+    subgraph CFG["Configuration (config.py)"]
+        C_PATHS["DATA_DIR=data | DB_DIR=chroma_db | COLLECTION=my_data"]
+        C_MODELS["EMBED_MODEL=paraphrase-multilingual-MiniLM-L12-v2 | LLM_MODEL=qwen2.5:3b"]
+        C_PARAMS["CHUNK_SIZE=800 | CHUNK_OVERLAP=100 | TOP_K=4"]
+    end
+
+    subgraph ING["Ingestion Pipeline (ingest.py)"]
+        DATA[("data/ (.pdf, .txt, .md)")]
+        LIST["list_files() (src/ingestion/parser.py)"]
+        OLD["indexed_files() (src/ingestion/indexer.py)"]
+        DEL{"Source deleted?"}
+        REM_OLD["remove(source) (src/ingestion/indexer.py)"]
+        HASH["file_hash() SHA-256 (src/ingestion/indexer.py)"]
+        CHG{"Hash changed?"}
+        SKIP["Skip unchanged file"]
+        LOAD["load_file(): PyPDFLoader / TextLoader + module tag (src/ingestion/parser.py)"]
+        META["Attach SHA-256 hash metadata (ingest.py)"]
+        CHUNK["split_documents(): RecursiveCharacterTextSplitter (src/ingestion/chunker.py)"]
+        REM_REP["remove(source) old chunks (src/ingestion/indexer.py)"]
+        ADD["add(chunks) in batches of 1000 (src/ingestion/indexer.py)"]
+
+        DATA --> LIST
+        LIST --> DEL
+        OLD --> DEL
+        DEL -- "Yes" --> REM_OLD
+        LIST --> HASH
+        HASH --> CHG
+        OLD --> CHG
+        CHG -- "No" --> SKIP
+        CHG -- "Yes" --> LOAD
+        LOAD --> META
+        META --> CHUNK
+        CHUNK --> REM_REP
+        REM_REP --> ADD
+    end
+
+    subgraph STORE["Embedding and Vector Store"]
+        EMB["get_embedder(): HuggingFaceEmbeddings, CPU, normalized (src/embedder.py)"]
+        DB[("Chroma Vector DB: chroma_db/ (collection: my_data)")]
+        EMB --> DB
+    end
+
+    subgraph QRY["Retrieval and Generation Pipeline (main.py)"]
+        Q["User Question (CLI input)"]
+        MOD{"Module mentioned? (regex in src/retrieval/retriever.py)"}
+        FSIM["Filtered similarity_search by module, k=max(2, TOP_K // n)"]
+        SIM["similarity_search, k=TOP_K"]
+        DOCS["Retrieved Chunks (source, page)"]
+        PROMPT["build_prompt(): date, rules, context, question (src/retrieval/prompts.py)"]
+        LLM["get_llm(): ChatOllama qwen2.5:3b (temp=0, num_ctx=4096, num_predict=600, repeat_penalty=1.1, reasoning=False) (src/retrieval/llm.py)"]
+        OUT["Print Citations + Stream Answer (main.py)"]
+
+        Q --> MOD
+        MOD -- "Yes" --> FSIM
+        MOD -- "No" --> SIM
+        DOCS --> PROMPT
+        Q --> PROMPT
+        PROMPT --> LLM
+        LLM --> OUT
+        DOCS --> OUT
+    end
+
+    subgraph EVAL["Evaluation (evaluate.py)"]
+        TESTS["TESTS: question, file name, expected page"]
+        CHK["Match file substring and page + 1"]
+        SCORE["Print PASS/FAIL and hit count"]
+
+        TESTS --> CHK
+        CHK --> SCORE
+    end
+
+    REM_OLD --> DB
+    REM_REP --> DB
+    ADD --> EMB
+    DB --> OLD
+
+    FSIM -- "embed query" --> EMB
+    FSIM -. "module filter" .-> DB
+    SIM -- "embed query" --> EMB
+    DB -- "top-k chunks" --> DOCS
+
+    TESTS --> MOD
+    DOCS --> CHK
+
+    CFG -.-> ING
+    CFG -.-> STORE
+    CFG -.-> QRY
+```
+ 
 ## Models
  
 | Job | Model | Runs in |
