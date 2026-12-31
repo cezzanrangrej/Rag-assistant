@@ -1,175 +1,135 @@
-# Local RAG Assistant
- 
-A personal assistant that answers questions from your own documents. It runs on your machine using LangChain, Chroma and Ollama.
- 
-## How it works
- 
-```
-Indexing:   files -> parser -> chunker -> embedding model -> Chroma
-Answering:  question -> embedding model -> retriever -> prompt -> LLM
-```
- 
+# RAG Personal Assistant
+
+A command-line assistant that answers questions from your own documents, built with LangChain, ChromaDB and OpenAI. It shows the files and pages it retrieved for each answer.
+
+## Features
+
+- Reads PDF, TXT, Markdown, PNG and JPG files, with OCR for scans and screenshots
+- Incremental indexing: only new or changed files are processed
+- Vector and BM25 keyword search, combined with Reciprocal Rank Fusion
+- Cross-encoder reranking
+- Filtering by module number, for example `module 2`
+- Basic follow-up questions
+- Personal profile (`about_me.md`) included in every prompt
+
 ## Architecture
- 
+
 ```mermaid
 flowchart TD
-    subgraph CFG["Configuration (config.py)"]
-        C_PATHS["DATA_DIR=data | DB_DIR=chroma_db | COLLECTION=my_data"]
-        C_MODELS["EMBED_MODEL=paraphrase-multilingual-MiniLM-L12-v2 | LLM_MODEL=qwen2.5:3b"]
-        C_PARAMS["CHUNK_SIZE=800 | CHUNK_OVERLAP=100 | TOP_K=4"]
+    subgraph ING["Indexing (ingest.py)"]
+        DATA[("data/")] --> HASH{"New or changed?<br/>(SHA-256)"}
+        HASH -- "No" --> SKIP["Skip"]
+        HASH -- "Yes" --> PARSE["Parse text, OCR if needed"]
+        PARSE --> CHUNK["Chunk and add metadata"]
+        CHUNK --> EMB["Embed"]
+        EMB --> DB[("ChromaDB")]
     end
 
-    subgraph ING["Ingestion Pipeline (ingest.py)"]
-        DATA[("data/ (.pdf, .txt, .md)")]
-        LIST["list_files() (src/ingestion/parser.py)"]
-        OLD["indexed_files() (src/ingestion/indexer.py)"]
-        DEL{"Source deleted?"}
-        REM_OLD["remove(source) (src/ingestion/indexer.py)"]
-        HASH["file_hash() SHA-256 (src/ingestion/indexer.py)"]
-        CHG{"Hash changed?"}
-        SKIP["Skip unchanged file"]
-        LOAD["load_file(): PyPDFLoader / TextLoader + module tag (src/ingestion/parser.py)"]
-        META["Attach SHA-256 hash metadata (ingest.py)"]
-        CHUNK["split_documents(): RecursiveCharacterTextSplitter (src/ingestion/chunker.py)"]
-        REM_REP["remove(source) old chunks (src/ingestion/indexer.py)"]
-        ADD["add(chunks) in batches of 1000 (src/ingestion/indexer.py)"]
-
-        DATA --> LIST
-        LIST --> DEL
-        OLD --> DEL
-        DEL -- "Yes" --> REM_OLD
-        LIST --> HASH
-        HASH --> CHG
-        OLD --> CHG
-        CHG -- "No" --> SKIP
-        CHG -- "Yes" --> LOAD
-        LOAD --> META
-        META --> CHUNK
-        CHUNK --> REM_REP
-        REM_REP --> ADD
+    subgraph QRY["Answering (main.py)"]
+        Q["Question"] --> VEC["Vector search"]
+        Q --> BM["BM25 search"]
+        VEC --> RRF["Rank fusion"]
+        BM --> RRF
+        RRF --> RR["Reranker: top 3"]
+        RR --> PROMPT["Prompt: date, profile, context, question"]
+        PROMPT --> LLM["OpenAI model"]
+        LLM --> OUT["Answer and retrieved pages"]
     end
 
-    subgraph STORE["Embedding and Vector Store"]
-        EMB["get_embedder(): HuggingFaceEmbeddings, CPU, normalized (src/embedder.py)"]
-        DB[("Chroma Vector DB: chroma_db/ (collection: my_data)")]
-        EMB --> DB
-    end
-
-    subgraph QRY["Retrieval and Generation Pipeline (main.py)"]
-        Q["User Question (CLI input)"]
-        MOD{"Module mentioned? (regex in src/retrieval/retriever.py)"}
-        FSIM["Filtered similarity_search by module, k=max(2, TOP_K // n)"]
-        SIM["similarity_search, k=TOP_K"]
-        DOCS["Retrieved Chunks (source, page)"]
-        PROMPT["build_prompt(): date, rules, context, question (src/retrieval/prompts.py)"]
-        LLM["get_llm(): ChatOllama qwen2.5:3b (temp=0, num_ctx=4096, num_predict=600, repeat_penalty=1.1, reasoning=False) (src/retrieval/llm.py)"]
-        OUT["Print Citations + Stream Answer (main.py)"]
-
-        Q --> MOD
-        MOD -- "Yes" --> FSIM
-        MOD -- "No" --> SIM
-        DOCS --> PROMPT
-        Q --> PROMPT
-        PROMPT --> LLM
-        LLM --> OUT
-        DOCS --> OUT
-    end
-
-    subgraph EVAL["Evaluation (evaluate.py)"]
-        TESTS["TESTS: question, file name, expected page"]
-        CHK["Match file substring and page + 1"]
-        SCORE["Print PASS/FAIL and hit count"]
-
-        TESTS --> CHK
-        CHK --> SCORE
-    end
-
-    REM_OLD --> DB
-    REM_REP --> DB
-    ADD --> EMB
-    DB --> OLD
-
-    FSIM -- "embed query" --> EMB
-    FSIM -. "module filter" .-> DB
-    SIM -- "embed query" --> EMB
-    DB -- "top-k chunks" --> DOCS
-
-    TESTS --> MOD
-    DOCS --> CHK
-
-    CFG -.-> ING
-    CFG -.-> STORE
-    CFG -.-> QRY
+    DB --> VEC
+    DB --> BM
 ```
- 
+
 ## Models
- 
-| Job | Model | Runs in |
+
+| Job | Model | Runs |
 |---|---|---|
-| Embedding | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | Python (CPU) |
-| Answering | `qwen2.5:3b` | Ollama |
- 
-To change a model, edit `config.py`. After changing the embedding model, run `ingest.py` again.
- 
-## Requirements
- 
-- Python 3.12
-- [Ollama](https://ollama.com)
-- 8 GB RAM (an NVIDIA GPU with 4 GB of memory helps)
- 
-## Setup (Windows)
- 
-```powershell
+| Embedding | `BAAI/bge-small-en-v1.5` | Locally (CPU) |
+| Reranking | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Locally (CPU) |
+| OCR | RapidOCR | Locally |
+| Answering | `gpt-6-luna` | OpenAI API |
+
+The embedding and reranking models are aimed at English text.
+
+## Setup (Windows, Command Prompt)
+
+Requires Python 3.12 and an OpenAI API key.
+
+```cmd
 py -3.12 -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-ollama pull qwen2.5:3b
+setx OPENAI_API_KEY "your-key-here"
 ```
- 
-The first run also downloads the embedding model, so it needs an internet connection.
- 
+
+Open a new Command Prompt after `setx`. The first run downloads the local models.
+
+In `config.py`, set:
+
+```python
+PROVIDER = "openai"
+OPENAI_MODEL = "gpt-6-luna"
+EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+MODE = "full"
+```
+
 ## Usage
- 
-1. Put `.pdf`, `.txt` or `.md` files in `data/`.
-2. Index them:
- 
-   ```powershell
+
+1. Put your files in `data/`.
+2. Optionally, create `about_me.md` in the project folder with a few key facts.
+3. Index the files:
+
+   ```cmd
    python ingest.py
    ```
- 
-3. Ask questions:
- 
-   ```powershell
+
+4. Ask questions:
+
+   ```cmd
    python main.py
    ```
- 
-Run `ingest.py` again whenever files are added, changed or removed. It rebuilds the whole index.
- 
-To search within one module, name it in the question, for example `What is the next-bit test in module 2?`. This works for files with `module` and a number in the file name.
- 
+
+Type `new` to clear the conversation context, or press Enter on an empty line to quit.
+
+Run `ingest.py` after adding, changing or removing files. After changing the embedding model or chunk settings, delete `chroma_db/` first.
+
+## Evaluation
+
+`python evaluate.py` checks whether the expected page is in the top 3 results. Measured on 26 self-written questions:
+
+| Setup | Hit rate | MRR | Avg latency |
+|---|---|---|---|
+| Vector search (MiniLM embeddings) | 57.7% (15/26) | 0.462 | 51 ms |
+| With reranker (MiniLM embeddings) | 80.8% (21/26) | 0.654 | 1134 ms |
+| Current setup (bge-small, BM25, reranker) | 80.8% (21/26) | 0.647 | 976 ms |
+
+Reranking gave the gain. Adding rank fusion with BM25, or switching the embedding model, did not change the hit rate. Latency is for retrieval only, and these numbers do not measure whether the answers are correct.
+
 ## Limitations
- 
-- Scanned PDFs and images are not read (no OCR yet).
-- Only a few chunks are retrieved, so "summarise the whole module" questions give partial answers.
-- No chat memory: each question is answered on its own.
-- Answers can be wrong. Check the cited page.
- 
+
+- OCR is unreliable on handwriting and blurry images, and can garble tables.
+- Only the top 3 results are used, so whole-document summaries and comparisons across many files are incomplete.
+- Follow-up handling is basic and not saved between sessions.
+- Misspelled questions may miss the right page.
+- Answers can be wrong. Check the source.
+
 ## Privacy
- 
-Your files and the index stay on your machine. `data/` and `chroma_db/` hold your content, so never commit them. Your `.gitignore` should contain:
- 
+
+Files and the index are stored locally, but **the retrieved text, your question and `about_me.md` are sent to OpenAI** to generate each answer. Do not put passwords or ID numbers in your files.
+
+Never commit personal data or keys. `.gitignore` should contain:
+
 ```
 .venv/
 data/
 chroma_db/
+about_me.md
 __pycache__/
 ```
- 
+
 ## Roadmap
- 
-- [ ] OCR for scanned files
-- [ ] Incremental indexing
-- [ ] Keyword search alongside vector search
-- [ ] Reranker
+
+- [ ] Streamlit chat interface
+- [ ] Table-aware parsing for marksheets
+- [ ] Larger test set, including unanswerable questions
 - [ ] Module summaries
- 
